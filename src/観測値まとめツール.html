@@ -134,6 +134,7 @@ footer a { color: var(--muted); }
   <section class="step" id="step1">
     <h2><span class="num">1</span>ファイル（CSV・Excel）を入れる</h2>
     <p class="hint">「ファイルをえらぶ」を押して、<b>Ctrl ＋ A</b> で全部えらぶか、<b>Ctrl を押しながらクリック</b>で何個でもえらべます。Excel を作ったあとに入れたファイルは、次の分として新しく読みます。ファイルはこのパソコンの中で読むだけで、どこにも送りません。</p>
+    <p class="hint"><b>あとから来たファイルを足すとき：</b>前にこのツールで作った Excel（ZIP のままでも OK）と、新しく来たファイルを一緒に入れて、もう一度作ってください。足した Excel ができます。</p>
     <div class="drop" id="drop">
       ここにファイルかフォルダをドラッグ
       <div class="row">
@@ -142,7 +143,7 @@ footer a { color: var(--muted); }
       </div>
     </div>
     <input type="file" id="dirInput" webkitdirectory multiple hidden>
-    <input type="file" id="fileInput" multiple accept=".csv,.xls,.xlsx,.xlsm,.xlsb" hidden>
+    <input type="file" id="fileInput" multiple accept=".csv,.xls,.xlsx,.xlsm,.xlsb,.zip" hidden>
     <div class="status" id="fileStatus"></div>
   </section>
 
@@ -175,7 +176,7 @@ footer a { color: var(--muted); }
 
   <footer>
     <span>Excel の読み込み：SheetJS　保存：JSZip</span>
-    <span><a href="#" id="resetLink">はじめからやり直す</a>　v1.1.0</span>
+    <span><a href="#" id="resetLink">はじめからやり直す</a>　v1.2.0</span>
   </footer>
 </main>
 
@@ -412,8 +413,15 @@ async function tablesOf(file) {
 
 // ---------- 見出しの名前で列をさがす ----------
 // 見つかったら { tc（時刻の列）, dc（日付の列、なければ -1）, hr（見出しの行）, first（最初のデータの行）, cols:[{j,label}] }
+// 前にこのツールで作った Excel（A1 が「日時」で、その下が「2006/12/31 24:00」のような日時）
+function isOwnOutput(tb) {
+  return tb.nR > 1 && cellText(tb.cell(0, 0)) === '日時' && timeOf(tb.cell(1, 0)).k === 'dt';
+}
+
 function findLayout(tb, timeKw, valueKw) {
   const tk = matchKey(timeKw), vk = matchKey(valueKw);
+  // 前に作った Excel は、観測時刻の見出しの名前に関係なく A 列の「日時」を使う
+  if (isOwnOutput(tb)) return valueColumns(tb, { tc: 0, dc: -1, hr: 0, own: true }, vk, valueKw);
   if (!tk) return { error: '観測時刻の見出しの名前を入れてください' };
   let seen = false;
   for (let i = 0; i < Math.min(tb.nR, 200); i++) {
@@ -503,6 +511,8 @@ function extract(tb, lay) {
     const r = rowMinutes(tb, lay, i, carry);
     if (!r) continue;
     if (r.is24) saw24 = true;
+    // 観測値がどれも空っぽの行（前に作った Excel の、データがない月の行など）は読まない
+    if (lay.cols.every(({ j }) => classify(tb.cell(i, j)).k === 'empty')) continue;
     mins.push(r.min); rows.push(i);
   }
   const n = rows.length;
@@ -527,12 +537,14 @@ async function readFile(file, timeKw, valueKw) {
     const b = extract(tb, lay);
     if (!b.mins.length) { errors.push('日時の行が見つかりません'); continue; }
     b.sheet = tb.sheet;
+    b.own = !!lay.own;
     blocks.push(b);
   }
   if (blocks.length > 1) {
     // 合うシートがいくつもあるときは、シート名も見出しに入れる
     for (const b of blocks) {
-      const pre = reYM.test(b.sheet) ? '' : b.sheet.trim();
+      // 前に作った Excel（シート名が「2005」などの年）は、シート名を入れない
+      const pre = b.own || reYM.test(b.sheet) || /^\s*\d{4}\s*$/.test(b.sheet) ? '' : b.sheet.trim();
       if (pre) for (const c of b.cols) c.label = `${pre} ${c.label}`;
     }
   }
@@ -552,14 +564,37 @@ function resetAll() {
 
 function natCmp(a, b) { return a.localeCompare(b, 'ja', { numeric: true }); }
 
+// 前に作った ZIP は、中の Excel・CSV を取り出して入れる
+async function openZips(list) {
+  const out = [];
+  for (const f of list) {
+    if (!/\.zip$/i.test(f.name)) { out.push(f); continue; }
+    try {
+      const zip = await JSZip.loadAsync(f, {
+        decodeFileName: b => { try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch (e) { return new TextDecoder('shift_jis').decode(b); } },
+      });
+      for (const e of Object.values(zip.files)) {
+        const name = e.name.split('/').pop();
+        if (e.dir || !DATA_EXT.test(name) || name.startsWith('~$')) continue;
+        const g = new File([await e.async('uint8array')], name, { lastModified: f.lastModified });
+        g.fromZip = f.name;
+        out.push(g);
+      }
+    } catch (e) { /* ZIP でないものは入れない */ }
+  }
+  return out;
+}
+
 async function addFiles(list) {
   if (state.busy) return;
+  state.busy = true;
+  try { list = await openZips(list); } finally { state.busy = false; }
   let files = list.filter(f => DATA_EXT.test(f.name) && !f.name.startsWith('~$'));
   // Excel を作ったあとに入れたファイルは、次の分として初めから読む
   if (files.length && state.made) resetAll();
   files = files.filter(f => { const k = `${f.name}|${f.size}|${f.lastModified}`; if (state.seen.has(k)) return false; state.seen.add(k); return true; });
   if (!files.length) {
-    if (!state.files.length) $('fileStatus').innerHTML = '<span class="warn">CSV か Excel のファイル（.csv・.xlsx・.xls）が見つかりませんでした。</span>';
+    if (!state.files.length) $('fileStatus').innerHTML = '<span class="warn">CSV か Excel のファイル（.csv・.xlsx・.xls・.zip）が見つかりませんでした。</span>';
     return;
   }
   state.files.push(...files);
@@ -580,7 +615,7 @@ function renderFileList() {
     const s = state.status.get(f);
     const st = s ? `<span class="st ${s.ok ? 'ok' : 'warn'}">${s.ok ? '✓' : '✗'} ${esc(s.text)}</span>`
       : f === state.sample ? '<span class="st">← 見本</span>' : '';
-    return `<li><span class="fn"><span class="no">${i + 1}</span>${esc(f.webkitRelativePath || f.name)}</span>${st}</li>`;
+    return `<li><span class="fn"><span class="no">${i + 1}</span>${esc(f.webkitRelativePath || f.name)}${f.fromZip ? `<span class="small">（${esc(f.fromZip)} の中）</span>` : ''}</span>${st}</li>`;
   }).join('') + '</ol>';
   $('fileStatus').innerHTML = h;
 }
@@ -596,7 +631,8 @@ function periodText(blocks) {
 // ---------- 2. 見本を出す（最初の 5 個のうち、見出しが合うファイル） ----------
 const PREVIEW_FILES = 5;
 async function loadPreview() {
-  const want = state.files.slice(0, PREVIEW_FILES);
+  // 見本は、ZIP から出したもの（前に作った Excel）より、新しく入れたファイルを先に見る
+  const want = state.files.filter(f => !f.fromZip).concat(state.files.filter(f => f.fromZip)).slice(0, PREVIEW_FILES);
   const cache = new Map(state.prev.map(p => [p.file, p]));
   const out = [];
   for (const f of want) {
@@ -616,7 +652,7 @@ function bestLayout(timeKw, valueKw) {
   for (const p of state.prev) {
     for (const t of p.tables) {
       const l = findLayout(t, timeKw, valueKw);
-      const score = l.error ? (l.tc != null ? 1 : 0) : 2;
+      const score = l.error ? (l.tc != null ? 1 : 0) : l.own ? 1.5 : 2;   // 前に作った Excel は、ほかに合うものがないときだけ見本にする
       if (!best || score > best.score) best = { p, tb: t, lay: l, score };
       if (score === 2) return best;
     }
@@ -645,7 +681,8 @@ function renderPreview() {
           ex = `たとえば「${esc(raw.trim())}」を ${minText(r.min)} と読みました`;
         }
       }
-      h += `<div class="line ok">✓ 観測時刻：${L(lay.tc)} 列（${lay.hr + 1} 行目の「${esc(cellText(tb.cell(lay.hr, lay.tc)))}」）`
+      h += lay.own ? `<div class="line ok">✓ 前にこのツールで作った Excel です。A 列の「日時」を使います</div>`
+        : `<div class="line ok">✓ 観測時刻：${L(lay.tc)} 列（${lay.hr + 1} 行目の「${esc(cellText(tb.cell(lay.hr, lay.tc)))}」）`
         + (lay.dc >= 0 ? `、日付は ${L(lay.dc)} 列` : '') + `。${ex}</div>`;
     } else h += `<div class="line warn">✗ ${esc(lay.error)}</div>`;
     if (lay.cols && lay.cols.length) {
@@ -913,7 +950,10 @@ async function make() {
       say(`読んでいます　${i + 1} / ${state.files.length}　${f.name}`, i / state.files.length * 0.5);
       try {
         const r = await readFile(f, timeKw, valueKw);
-        if (r.blocks.length) { okFiles++; blocks.push(...r.blocks); state.status.set(f, { ok: true, text: periodText(r.blocks) }); }
+        if (r.blocks.length) {
+          okFiles++; blocks.push(...r.blocks);
+          state.status.set(f, { ok: true, text: (r.blocks.some(b => b.own) ? '前に作った Excel・' : '') + periodText(r.blocks) });
+        }
         else {
           failed.push(`${f.name}（${r.error || 'データが見つかりません'}）`);
           state.status.set(f, { ok: false, text: r.error || 'データが見つかりません' });
@@ -928,6 +968,9 @@ async function make() {
     if (!blocks.length) throw new Error('どのファイルからもデータが見つかりませんでした');
 
     // 観測の間隔を決めて、年ごとにならべる
+    // 同じ日時が両方にあるときは、前に作った Excel より新しく入れたファイルの値を使う（先に入れたほうが使われる）
+    blocks.sort((a, b) => a.own - b.own);
+    const ownFiles = new Set(blocks.filter(b => b.own).map(b => b.file)).size;
     const step = detectStep(blocks);
     if (!step || 1440 % step) throw new Error(`観測の間隔（${step} 分）がわかりませんでした`);
     STEP = step; PER_DAY = 1440 / step;
@@ -946,7 +989,8 @@ async function make() {
     const skipped = allYears.filter(yr => !years.includes(yr)).map(yr => yr.y);
 
     // 読んだ結果
-    let rh = `<b class="ok">読めたファイル ${okFiles} 個</b>（${ymText(lo)}〜${ymText(hi - 1)}、${stepText(step)}おき）`;
+    let rh = `<b class="ok">読めたファイル ${okFiles} 個</b>（${ymText(lo)}〜${ymText(hi - 1)}、${stepText(step)}おき）`
+      + (ownFiles ? `<div>前に作った Excel ${ownFiles} 個に、新しいファイル ${okFiles - ownFiles} 個を足しました。</div>` : '');
     if (failed.length) rh += `<details open><summary class="warn">読めなかったファイル ${failed.length} 個</summary><ul>${failed.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
     const mm = nameMismatches(blocks, end);
     if (mm.length) rh += `<details open><summary class="warn">ファイル名と中身の年がちがうファイル ${mm.length} 個（中に書いてある日時で入れています）</summary><ul>${mm.map(t => `<li>${esc(t)}</li>`).join('')}</ul></details>`;
@@ -989,7 +1033,7 @@ async function make() {
       + `<span class="small">保存されないときは <a href="${lastUrl}" download="${esc(name)}">ここを押す</a>。`
       + (end ? `日時は「その時刻までの ${stepText(step)}」の観測値です（1 日は ${hm(step)}〜24:00）。` : `日時は「その時刻からの ${stepText(step)}」の観測値です（1 日は 0:00〜${hm(1440 - step)}）。`)
       + '</span>'
-      + (conflicts ? `<br><span class="warn">同じ日時に別の値が入っていたところが ${conflicts} か所ありました（先に読んだファイルの値を使っています）。</span>` : '')
+      + (conflicts ? `<br><span class="warn">同じ日時に別の値が入っていたところが ${conflicts} か所ありました（${ownFiles ? '前に作った Excel より、新しく入れたファイルの値' : '先に読んだファイルの値'}を使っています）。</span>` : '')
       + (skipped.length ? `<br><span class="small">データがない年は作っていません：${skipped.join('・')}</span>` : '');
     showResult(g, years);
     state.made = true;
