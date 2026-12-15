@@ -97,6 +97,14 @@ progress { width: 100%; height: 14px; margin: 10px 0 0; }
 .warn { color: var(--bad); }
 .ok { color: var(--good); }
 .found { margin: 12px 0 0; }
+.flist { list-style: none; margin: 8px 0 0; padding: 0; max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; background: var(--input); }
+.flist li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 12px; padding: 3px 10px; border-bottom: 1px solid var(--line); }
+.flist li:last-child { border-bottom: none; }
+.flist .fn { overflow-wrap: anywhere; }
+.flist .no { display: inline-block; min-width: 2.6em; color: var(--muted); }
+.flist .st { white-space: nowrap; color: var(--muted); }
+.flist .st.ok { color: var(--good); }
+.flist .st.warn { color: var(--bad); }
 .found .line { margin: 2px 0; }
 details { margin: 8px 0 0; }
 details summary { cursor: pointer; color: var(--text2); }
@@ -167,7 +175,7 @@ footer a { color: var(--muted); }
 
   <footer>
     <span>Excel の読み込み：SheetJS　保存：JSZip</span>
-    <span><a href="#" id="resetLink">はじめからやり直す</a>　v1.0.0</span>
+    <span><a href="#" id="resetLink">はじめからやり直す</a>　v1.1.0</span>
   </footer>
 </main>
 
@@ -533,10 +541,10 @@ async function readFile(file, timeKw, valueKw) {
 }
 
 // ---------- 1. ファイルを入れる ----------
-const state = { seen: new Set(), files: [], busy: false, made: false, prev: [] };
+const state = { seen: new Set(), files: [], busy: false, made: false, prev: [], status: new Map(), sample: null };
 
 function resetAll() {
-  state.seen.clear(); state.files = []; state.made = false; state.prev = [];
+  state.seen.clear(); state.files = []; state.made = false; state.prev = []; state.status = new Map(); state.sample = null;
   $('fileStatus').innerHTML = ''; $('found').innerHTML = ''; $('preview').innerHTML = '';
   $('makeStatus').innerHTML = ''; $('readStatus').innerHTML = ''; $('resultWrap').innerHTML = '';
   $('step2').classList.add('off'); $('step3').classList.add('off');
@@ -556,9 +564,33 @@ async function addFiles(list) {
   }
   state.files.push(...files);
   state.files.sort((a, b) => natCmp(a.webkitRelativePath || a.name, b.webkitRelativePath || b.name));
-  $('fileStatus').innerHTML = `<b class="ok">入れたファイル ${state.files.length} 個</b>（${esc(state.files[0].name)} など）`;
+  renderFileList();
   $('step2').classList.remove('off');
   await loadPreview();
+}
+
+// 入れたファイルの一覧（作ったあとは、読めたか・中身はいつのデータかも出す）
+function renderFileList() {
+  const n = state.files.length;
+  if (!n) { $('fileStatus').innerHTML = ''; return; }
+  const ok = [...state.status.values()].filter(s => s.ok).length, ng = state.status.size - ok;
+  let h = `<b class="ok">入れたファイル ${n} 個</b>`;
+  if (state.status.size) h += `　<span class="small">読めた ${ok} 個${ng ? `・<span class="warn">読めなかった ${ng} 個</span>` : ''}</span>`;
+  h += '<ol class="flist">' + state.files.map((f, i) => {
+    const s = state.status.get(f);
+    const st = s ? `<span class="st ${s.ok ? 'ok' : 'warn'}">${s.ok ? '✓' : '✗'} ${esc(s.text)}</span>`
+      : f === state.sample ? '<span class="st">← 見本</span>' : '';
+    return `<li><span class="fn"><span class="no">${i + 1}</span>${esc(f.webkitRelativePath || f.name)}</span>${st}</li>`;
+  }).join('') + '</ol>';
+  $('fileStatus').innerHTML = h;
+}
+// ファイルの中身の期間（24:00＝次の日の 0:00 で次の月にならないように、最後は 1 分前で見る）
+function periodText(blocks) {
+  let lo = Infinity, hi = -Infinity;
+  for (const b of blocks) for (const m of b.mins) { if (m < lo) lo = m; if (m > hi) hi = m; }
+  const ym = m => { const [y, mo] = ymd(Math.floor(m / 1440)); return `${y}年${mo}月`; };
+  const a = ym(lo), z = ym(Math.max(lo, hi - 1));
+  return `中身は ${a === z ? a : `${a}〜${z}`}`;
 }
 
 // ---------- 2. 見本を出す（最初の 5 個のうち、見出しが合うファイル） ----------
@@ -597,6 +629,7 @@ function renderPreview() {
   if (!state.prev.length) return;
   const timeKw = $('timeKw').value.trim(), valueKw = $('valueKw').value.trim();
   const { p, tb, lay } = bestLayout(timeKw, valueKw);
+  if (state.sample !== p.file) { state.sample = p.file; renderFileList(); }
   const name = esc(p.file.name) + (tb && tb.sheet ? `（シート「${esc(tb.sheet)}」）` : '');
   const L = j => XLSX.utils.encode_col(tb.col0 + j);
   let h = `<div class="small">見本：${name}</div>`;
@@ -874,16 +907,24 @@ async function make() {
     // 全部のファイルを読む
     const blocks = [], failed = [];
     let okFiles = 0;
+    state.status = new Map();
     for (let i = 0; i < state.files.length; i++) {
       const f = state.files[i];
       say(`読んでいます　${i + 1} / ${state.files.length}　${f.name}`, i / state.files.length * 0.5);
       try {
         const r = await readFile(f, timeKw, valueKw);
-        if (r.blocks.length) { okFiles++; blocks.push(...r.blocks); }
-        else failed.push(`${f.name}（${r.error || 'データが見つかりません'}）`);
-      } catch (e) { failed.push(`${f.name}（開けませんでした：${e.message || e}）`); }
+        if (r.blocks.length) { okFiles++; blocks.push(...r.blocks); state.status.set(f, { ok: true, text: periodText(r.blocks) }); }
+        else {
+          failed.push(`${f.name}（${r.error || 'データが見つかりません'}）`);
+          state.status.set(f, { ok: false, text: r.error || 'データが見つかりません' });
+        }
+      } catch (e) {
+        failed.push(`${f.name}（開けませんでした：${e.message || e}）`);
+        state.status.set(f, { ok: false, text: `開けませんでした：${e.message || e}` });
+      }
       if (i % 2 === 1) await new Promise(r => setTimeout(r));
     }
+    renderFileList();
     if (!blocks.length) throw new Error('どのファイルからもデータが見つかりませんでした');
 
     // 観測の間隔を決めて、年ごとにならべる
