@@ -8,7 +8,8 @@
 
 ## 使い方
 
-`dist/観測値まとめツール.html` を Edge か Chrome で開きます。インターネットにつながっていなくても動きます。
+公開ページ https://yamamotowt08.github.io/kansoku-matome-tool/ を開くと、そのまま使えます。
+ファイルで使うときは、[リリース](https://github.com/yamamotowt08/kansoku-matome-tool/releases/latest) の `kansoku-matome-tool.html`（または `dist/観測値まとめツール.html`）を Edge か Chrome で開きます。インターネットにつながっていなくても動きます。
 ファイルはそのパソコンの中で読むだけで、どこにも送りません。
 
 ## 見出しのさがし方
